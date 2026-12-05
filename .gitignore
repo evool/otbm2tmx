@@ -1,0 +1,11 @@
+/otbm map/
+/sprites/
+/out/
+*.otbm
+*.otb
+Tibia.dat
+Tibia.spr
+Tibia.pic
+Tibia.exe
+__pycache__/
+.venv/

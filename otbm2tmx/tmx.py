@@ -1,0 +1,344 @@
+"""Export an editable Tiled map and image-collection tilesets."""
+
+import base64
+import json
+import struct
+import zlib
+from collections import Counter
+from dataclasses import dataclass, field
+from itertools import count
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+from .art import HOOK_EAST, HOOK_SOUTH, TILE_SIZE, Appearance, CatalogItem, Sprites, write_png
+from .binary import FormatError
+from .metadata import Spawn
+from .otbm import Item, Location, MapData, Position, Properties
+
+CHUNK_SIZE = 16
+CHUNK_FORMAT = f"<{CHUNK_SIZE * CHUNK_SIZE}I"
+
+
+def xml_text(value: str) -> str:
+    # XML 1.0 cannot store these characters, even as character references.
+    return "".join(
+        f"\\u{ord(char):04x}"
+        if (ord(char) < 32 and char not in "\t\r\n") or char in "\ufffe\uffff"
+        else char
+        for char in value
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectReference:
+    id: int
+
+
+def write_properties(parent: ET.Element, values: dict):
+    if not values:
+        return
+    props = ET.SubElement(parent, "properties")
+    for name, value in values.items():
+        attributes = {"name": name}
+        if isinstance(value, ObjectReference):
+            attributes.update(type="object", value=str(value.id))
+        elif isinstance(value, bool):
+            attributes.update(type="bool", value=str(value).lower())
+        elif isinstance(value, int) and -(2**31) <= value < 2**31:
+            attributes.update(type="int", value=str(value))
+        else:
+            value = xml_text(str(value))
+            if "\n" in value or "\r" in value:
+                # Tiled stores multiline string properties as element content.
+                ET.SubElement(props, "property", attributes).text = value
+                continue
+            attributes["value"] = value
+        ET.SubElement(props, "property", attributes)
+
+
+def write_xml(path: Path, root: ET.Element):
+    ET.indent(root)
+    ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
+
+
+@dataclass(slots=True)
+class Graphic:
+    gid: int
+    size: tuple[int, int]
+
+
+@dataclass(slots=True)
+class LayerStack:
+    chunks: dict[tuple[int, int], list[int]] = field(default_factory=dict)
+    objects: list[ET.Element] = field(default_factory=list)
+
+    def set_cell(self, x: int, y: int, gid: int):
+        cx, dx = divmod(x, CHUNK_SIZE)
+        cy, dy = divmod(y, CHUNK_SIZE)
+        chunks = self.chunks
+        key = (cx * CHUNK_SIZE, cy * CHUNK_SIZE)
+        if key not in chunks:
+            chunks[key] = [0] * (CHUNK_SIZE * CHUNK_SIZE)
+        chunks[key][dy * CHUNK_SIZE + dx] = gid
+
+
+@dataclass(slots=True)
+class Floor:
+    tile_count: int = 0
+    stack: dict[int, LayerStack] = field(default_factory=dict)
+    metadata: dict[str, list[ET.Element]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ExportStats:
+    floors: int = 0
+    tiles: int = 0
+    placed_items: int = 0
+    tile_objects: int = 0
+    container_items: int = 0
+    objects: Counter = field(default_factory=Counter)
+
+
+class TileGraphics:
+    """Collect used appearances and assign GIDs in contiguous tileset ranges."""
+
+    def __init__(self, path: Path, sprites: Sprites):
+        self.path = path
+        self.sprites = sprites
+        self.graphics: dict[tuple[int, Position], Graphic] = {}
+        self.groups: dict[tuple[int, int], list[tuple[int, Appearance, CatalogItem, Position]]] = {}
+
+    def collect(
+        self, item: Item, entry: CatalogItem, appearance: Appearance, position: Position,
+        hooks: set[int],
+    ):
+        variant = appearance.variant(item, position, hooks)
+        key = (item.server_id, variant)
+        if key not in self.graphics:
+            self.graphics[key] = Graphic(0, appearance.size)
+            self.groups.setdefault(appearance.offset, []).append(
+                (item.server_id, appearance, entry, variant)
+            )
+        return self.graphics[key]
+
+    def write(self, root: ET.Element):
+        images = self.path / "tiles"
+        images.mkdir()
+        first_gid = 1
+        # Client IDs can be shared by multiple server items with different properties.
+        written_images = set()
+        for number, (offset, records) in enumerate(sorted(self.groups.items()), 1):
+            name = f"tiles-{number:02}"
+            filename = f"{name}.tsx"
+            records.sort(key=lambda record: (record[0], record[3]))
+            tileset = ET.Element(
+                "tileset", version="1.10", name=name, columns="0",
+                tilewidth=str(max(record[1].size[0] for record in records)),
+                tileheight=str(max(record[1].size[1] for record in records)),
+                tilecount=str(len(records)), objectalignment="bottomleft",
+            )
+            if offset != (0, 0):
+                ET.SubElement(tileset, "tileoffset", x=str(offset[0]), y=str(offset[1]))
+            ET.SubElement(tileset, "grid", orientation="orthogonal", width="1", height="1")
+            for tile_id, (server, appearance, entry, variant) in enumerate(records):
+                self.graphics[server, variant].gid = first_gid + tile_id
+                suffix = "-".join(map(str, variant))
+                image = f"{entry.client_id}-{suffix}.png"
+                if image not in written_images:
+                    try:
+                        rgba = self.sprites.composite(appearance, variant)
+                    except FormatError as exc:
+                        raise FormatError(
+                            f"item {server} (client ID {entry.client_id}): {exc}"
+                        ) from exc
+                    write_png(images / image, appearance.size, rgba)
+                    written_images.add(image)
+                tile = ET.SubElement(tileset, "tile", id=str(tile_id))
+                write_properties(tile, {"serverId": server, "clientId": entry.client_id})
+                width, height = appearance.size
+                ET.SubElement(tile, "image", source=f"tiles/{image}",
+                              width=str(width), height=str(height))
+            write_xml(self.path / filename, tileset)
+            ET.SubElement(root, "tileset", firstgid=str(first_gid), source=filename)
+            first_gid += len(records)
+
+
+class MapWriter:
+    def __init__(
+        self, source: Path, output: Path, catalog: dict[int, CatalogItem],
+        appearances: dict[int, Appearance], sprites: Sprites,
+    ):
+        self.source = source
+        self.catalog = catalog
+        self.appearances = appearances
+        self.graphics = TileGraphics(output, sprites)
+        self.floors: dict[int, Floor] = {}
+        self.object_ids = count(1)
+        self.layer_ids = count(1)
+        self.stats = ExportStats()
+
+    def appearance(self, item: Item, position: Position) -> tuple[CatalogItem, Appearance]:
+        entry = self.catalog.get(item.server_id)
+        if entry is None:
+            raise FormatError(f"{self.source}: no items.otb entry for item {item.server_id} "
+                              f"at {position}")
+        appearance = self.appearances.get(entry.client_id)
+        if appearance is None:
+            raise FormatError(f"{self.source}: item {item.server_id} at {position} refers to "
+                              f"missing Tibia.dat item {entry.client_id}")
+        return entry, appearance
+
+    def contents(self, item: Item, position: Position) -> dict:
+        entry, _ = self.appearance(item, position)
+        self.stats.container_items += 1
+        result = {"serverId": item.server_id, "clientId": entry.client_id}
+        if item.properties:
+            result.update(item.properties)
+        if item.contents:
+            result["contents"] = [self.contents(child, position) for child in item.contents]
+        return result
+
+    def add_tiles(self, data: MapData):
+        placements = []
+        for tile in data.tiles:
+            x, y, z = tile.position
+            floor = self.floors.setdefault(z, Floor())
+            floor.tile_count += 1
+            if tile.flags or tile.house_id or not tile.items:
+                properties = {}
+                if tile.flags:
+                    properties["tileFlags"] = tile.flags
+                if tile.house_id:
+                    properties["houseId"] = tile.house_id
+                self.add_location("Tile metadata", Location(tile.position, "", "Tile", properties))
+            if not tile.items:
+                continue
+            definitions = [self.appearance(item, tile.position) for item in tile.items]
+            hooks = {flag for _, appearance in definitions for flag in appearance.flags
+                     if flag in (HOOK_EAST, HOOK_SOUTH)}
+            start = 0 if definitions[0][0].is_ground else 1
+            for depth, (item, (entry, appearance)) in enumerate(zip(tile.items, definitions), start):
+                layers = floor.stack.get(depth)
+                if layers is None:
+                    layers = floor.stack[depth] = LayerStack()
+                graphic = self.graphics.collect(item, entry, appearance, tile.position, hooks)
+                placements.append((layers, x, y, item, graphic, tile.position))
+        self.stats.tiles = len(data.tiles)
+        self.stats.placed_items = len(placements)
+        return placements
+
+    def put_tiles(self, placements):
+        for layers, x, y, item, graphic, position in placements:
+            if not (item.properties or item.contents):
+                layers.set_cell(x, y, graphic.gid)
+                continue
+            properties = dict(item.properties or {})
+            if item.contents:
+                properties["contents"] = json.dumps(
+                    [self.contents(child, position) for child in item.contents],
+                    ensure_ascii=False, separators=(",", ":"),
+                )
+            width, height = graphic.size
+            obj = self.make_object(
+                f"Item {item.server_id}", "Item", x * TILE_SIZE, (y + 1) * TILE_SIZE,
+                gid=str(graphic.gid), width=str(width), height=str(height),
+            )
+            write_properties(obj, properties)
+            layers.objects.append(obj)
+            self.stats.tile_objects += 1
+
+    def make_object(self, name: str, kind: str, x: int, y: int, **attributes) -> ET.Element:
+        self.stats.objects[kind] += 1
+        return ET.Element("object", id=str(next(self.object_ids)), type=kind, name=xml_text(name),
+                          x=str(x), y=str(y), **attributes)
+
+    def add_location(self, layer: str, location: Location, **extra) -> ET.Element:
+        x, y, z = location.position
+        floor = self.floors.setdefault(z, Floor())
+        properties = {**location.properties, **extra}
+        if location.kind == "Spawn":
+            radius = location.properties["radius"]
+            extent = (radius * 2 + 1) * TILE_SIZE
+            obj = self.make_object(
+                location.name, location.kind, (x - radius) * TILE_SIZE, (y - radius) * TILE_SIZE,
+                width=str(extent), height=str(extent),
+            )
+            write_properties(obj, properties)
+        else:
+            obj = self.make_object(
+                location.name, location.kind, x * TILE_SIZE + TILE_SIZE // 2,
+                y * TILE_SIZE + TILE_SIZE // 2,
+            )
+            write_properties(obj, properties)
+            ET.SubElement(obj, "point")
+        floor.metadata.setdefault(layer, []).append(obj)
+        return obj
+
+    def add_metadata(self, data: MapData, spawns: list[Spawn], entries: list[Location]):
+        layers = {"Town": "Towns", "Waypoint": "Waypoints", "HouseEntry": "House entries"}
+        for location in (*data.locations, *entries):
+            self.add_location(layers[location.kind], location)
+        for spawn in spawns:
+            area = self.add_location("Spawn areas", spawn.center)
+            reference = ObjectReference(int(area.attrib["id"]))
+            for creature in spawn.creatures:
+                self.add_location("Creatures", creature, spawn=reference)
+
+    def write_floor(self, root: ET.Element, z: int, floor: Floor, visible: bool):
+        group = ET.SubElement(root, "group", id=str(next(self.layer_ids)), name=f"Z={z}",
+                              visible=str(int(visible)))
+        write_properties(group, {"z": z})
+        for depth, stack in sorted(floor.stack.items()):
+            name = "Ground" if depth == 0 else f"Stack {depth}"
+            layer = ET.SubElement(group, "layer", id=str(next(self.layer_ids)), name=name,
+                                  width="0", height="0")
+            write_properties(layer, {"stackLevel": depth})
+            data = ET.SubElement(layer, "data", encoding="base64", compression="zlib")
+            for (x, y), gids in sorted(stack.chunks.items(), key=lambda entry: entry[0][::-1]):
+                encoded = base64.b64encode(zlib.compress(struct.pack(CHUNK_FORMAT, *gids)))
+                chunk = ET.SubElement(data, "chunk", x=str(x), y=str(y),
+                                      width=str(CHUNK_SIZE), height=str(CHUNK_SIZE))
+                chunk.text = encoded.decode("ascii")
+            if stack.objects:
+                objects = ET.SubElement(group, "objectgroup", id=str(next(self.layer_ids)),
+                                        name=f"{name} items", draworder="topdown")
+                write_properties(objects, {"stackLevel": depth})
+                objects.extend(stack.objects)
+        for name, entries in floor.metadata.items():
+            objects = ET.SubElement(group, "objectgroup", id=str(next(self.layer_ids)),
+                                    name=name, visible="0")
+            objects.extend(entries)
+
+    def write(
+        self, path: Path, data: MapData, spawns: list[Spawn], entries: list[Location],
+        houses_without_entry: list[Properties],
+    ) -> ExportStats:
+        root = ET.Element(
+            "map", version="1.10", orientation="orthogonal", renderorder="right-down",
+            infinite="1", width="0", height="0", tilewidth=str(TILE_SIZE),
+            tileheight=str(TILE_SIZE),
+        )
+        properties: Properties = {
+            "otbmVersion": 2, "otbmWidth": data.width, "otbmHeight": data.height,
+            "otbMajorVersion": data.items_version[0], "otbMinorVersion": data.items_version[1],
+        }
+        if data.descriptions:
+            properties["description"] = "\n".join(data.descriptions)
+        if houses_without_entry:
+            properties["housesWithoutEntry"] = json.dumps(houses_without_entry, ensure_ascii=False)
+        write_properties(root, properties)
+        placements = self.add_tiles(data)
+        self.add_metadata(data, spawns, entries)
+        self.graphics.write(root)
+        self.put_tiles(placements)
+        if self.floors:
+            visible_z = 7 if 7 in self.floors else min(
+                self.floors, key=lambda z: (-self.floors[z].tile_count, z)
+            )
+            for z, floor in sorted(self.floors.items()):
+                self.write_floor(root, z, floor, z == visible_z)
+        root.attrib["nextlayerid"] = str(next(self.layer_ids))
+        root.attrib["nextobjectid"] = str(next(self.object_ids))
+        write_xml(path, root)
+        self.stats.floors = len(self.floors)
+        return self.stats
