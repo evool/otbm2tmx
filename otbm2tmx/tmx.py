@@ -71,25 +71,20 @@ class Graphic:
 
 
 @dataclass(slots=True)
-class LayerStack:
-    chunks: dict[tuple[int, int], list[int]] = field(default_factory=dict)
-    objects: list[ET.Element] = field(default_factory=list)
+class Floor:
+    tile_count: int = 0
+    ground_chunks: dict[tuple[int, int], list[int]] = field(default_factory=dict)
+    items: list[tuple[tuple[int, bool, int, int], ET.Element]] = field(default_factory=list)
+    metadata: dict[str, list[ET.Element]] = field(default_factory=dict)
 
-    def set_cell(self, x: int, y: int, gid: int):
+    def set_ground(self, x: int, y: int, gid: int):
         cx, dx = divmod(x, CHUNK_SIZE)
         cy, dy = divmod(y, CHUNK_SIZE)
-        chunks = self.chunks
+        chunks = self.ground_chunks
         key = (cx * CHUNK_SIZE, cy * CHUNK_SIZE)
         if key not in chunks:
             chunks[key] = [0] * (CHUNK_SIZE * CHUNK_SIZE)
         chunks[key][dy * CHUNK_SIZE + dx] = gid
-
-
-@dataclass(slots=True)
-class Floor:
-    tile_count: int = 0
-    stack: dict[int, LayerStack] = field(default_factory=dict)
-    metadata: dict[str, list[ET.Element]] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -231,7 +226,7 @@ class MapWriter:
     def add_tiles(self, data: MapData):
         placements = []
         for tile in data.tiles:
-            x, y, z = tile.position
+            z = tile.position[2]
             floor = self.floors.setdefault(z, Floor())
             floor.tile_count += 1
             if tile.flags or tile.house_id or not tile.items:
@@ -248,33 +243,36 @@ class MapWriter:
                      if flag in (HOOK_EAST, HOOK_SOUTH)}
             start = 0 if definitions[0][0].is_ground else 1
             for depth, (item, (entry, appearance)) in enumerate(zip(tile.items, definitions), start):
-                layers = floor.stack.get(depth)
-                if layers is None:
-                    layers = floor.stack[depth] = LayerStack()
                 graphic = self.graphics.collect(item, entry, appearance, tile.position, hooks)
-                placements.append((layers, x, y, item, graphic, tile.position))
+                placements.append((floor, tile.position, depth, item, graphic))
         self.stats.tiles = len(data.tiles)
         self.stats.placed_items = len(placements)
         return placements
 
     def put_tiles(self, placements):
-        for layers, x, y, item, graphic, position in placements:
-            if not (item.properties or item.contents):
-                layers.set_cell(x, y, graphic.gid)
+        for floor, position, depth, item, graphic in placements:
+            x, y, _ = position
+            has_instance_data = bool(item.properties or item.contents)
+            if depth == 0 and not has_instance_data:
+                floor.set_ground(x, y, graphic.gid)
                 continue
-            properties = dict(item.properties or {})
+            properties = {**(item.properties or {}), "stackLevel": depth}
             if item.contents:
                 properties["contents"] = json.dumps(
                     [self.contents(child, position) for child in item.contents],
                     ensure_ascii=False, separators=(",", ":"),
                 )
             width, height = graphic.size
+            name = f"Item {item.server_id}" if has_instance_data else ""
             obj = self.make_object(
-                f"Item {item.server_id}", "Item", x * TILE_SIZE, (y + 1) * TILE_SIZE,
+                name, "Item", x * TILE_SIZE, (y + 1) * TILE_SIZE,
                 gid=str(graphic.gid), width=str(width), height=str(height),
             )
             write_properties(obj, properties)
-            layers.objects.append(obj)
+            # Former tile layers drew in Y, X order before their object layer.
+            # For former objects, ties on Y retain source order through the stable sort.
+            order = (depth, has_instance_data, y, 0 if has_instance_data else x)
+            floor.items.append((order, obj))
             self.stats.tile_objects += 1
 
     def make_object(self, name: str, kind: str, x: int, y: int, **attributes) -> ET.Element:
@@ -318,22 +316,21 @@ class MapWriter:
         group = ET.SubElement(root, "group", id=str(next(self.layer_ids)), name=f"Z={z}",
                               visible=str(int(visible)))
         write_properties(group, {"z": z})
-        for depth, stack in sorted(floor.stack.items()):
-            name = "Ground" if depth == 0 else f"Stack {depth}"
-            layer = ET.SubElement(group, "layer", id=str(next(self.layer_ids)), name=name,
+        if floor.ground_chunks:
+            layer = ET.SubElement(group, "layer", id=str(next(self.layer_ids)), name="Ground",
                                   width="0", height="0")
-            write_properties(layer, {"stackLevel": depth})
+            write_properties(layer, {"stackLevel": 0})
             data = ET.SubElement(layer, "data", encoding="base64", compression="zlib")
-            for (x, y), gids in sorted(stack.chunks.items(), key=lambda entry: entry[0][::-1]):
+            for (x, y), gids in sorted(floor.ground_chunks.items(), key=lambda entry: entry[0][::-1]):
                 encoded = base64.b64encode(zlib.compress(struct.pack(CHUNK_FORMAT, *gids)))
                 chunk = ET.SubElement(data, "chunk", x=str(x), y=str(y),
                                       width=str(CHUNK_SIZE), height=str(CHUNK_SIZE))
                 chunk.text = encoded.decode("ascii")
-            if stack.objects:
-                objects = ET.SubElement(group, "objectgroup", id=str(next(self.layer_ids)),
-                                        name=f"{name} items", draworder="topdown")
-                write_properties(objects, {"stackLevel": depth})
-                objects.extend(stack.objects)
+        if floor.items:
+            objects = ET.SubElement(group, "objectgroup", id=str(next(self.layer_ids)),
+                                    name="Items", draworder="index")
+            floor.items.sort(key=lambda entry: entry[0])
+            objects.extend(item for _, item in floor.items)
         for name, entries in floor.metadata.items():
             objects = ET.SubElement(group, "objectgroup", id=str(next(self.layer_ids)),
                                     name=name, visible="0")

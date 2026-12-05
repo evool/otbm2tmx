@@ -125,7 +125,7 @@ class ConversionTest(unittest.TestCase):
         )
         code, stdout, stderr = self.run_cli()
         self.assertEqual(code, 0, stderr)
-        self.assertIn("2 floors, 3 tiles, 6 placed items (2 tile objects), 2 container items", stdout)
+        self.assertIn("2 floors, 3 tiles, 6 placed items (3 tile objects), 2 container items", stdout)
         self.assertIn("item 253 at (257, 514, 7)", stderr)
 
         root = ET.parse(self.output / "fixture.tmx").getroot()
@@ -133,13 +133,14 @@ class ConversionTest(unittest.TestCase):
         lower, level = root.findall("group")
         self.assertEqual((level.get("name"), level.get("visible")), ("Z=7", "1"))
         self.assertEqual((lower.get("name"), lower.get("visible")), ("Z=8", "0"))
-        self.assertEqual([layer.get("name") for layer in level if layer.tag != "properties"][:5],
-                         ["Ground", "Stack 1", "Stack 1 items", "Stack 2", "Stack 2 items"])
+        self.assertEqual([layer.get("name") for layer in level if layer.tag != "properties"][:2],
+                         ["Ground", "Items"])
         chest = level.find(".//object[@name='Item 253']")
         self.assertEqual((chest.get("x"), chest.get("y")), ("8224", "16480"))
         self.assertEqual((chest.get("width"), chest.get("height")), ("64", "32"))
         props = properties(chest)
         self.assertEqual(props["actionId"], ("int", "65534"))
+        self.assertEqual(props["stackLevel"], ("int", "1"))
         self.assertEqual(base64.b64decode(props["otbmRawAttributes"][1]), unknown)
         contents = json.loads(props["contents"][1])
         self.assertEqual(contents[0]["count"], 2)
@@ -241,12 +242,54 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual(images[0][0], images[0][2])
         self.assertEqual(images[1], [images[0][1], images[0][0], images[0][1]])
 
-        chunk = root.find(".//layer[@name='Stack 1']/data/chunk")
-        gids = struct.unpack("<256I", zlib.decompress(base64.b64decode(chunk.text)))
-        obj = root.find(".//object[@name='Item 253']")
-        self.assertEqual(gids[:3], (1, 2, 0))
-        self.assertEqual(int(obj.attrib["gid"]), gids[0])
-        self.assertEqual(properties(obj)["actionId"], ("int", "42"))
+        items = root.find(".//objectgroup[@name='Items']")
+        self.assertEqual(items.attrib["draworder"], "index")
+        first, second, annotated = items.findall("object")
+        self.assertEqual([int(obj.attrib["gid"]) for obj in (first, second, annotated)], [1, 2, 1])
+        self.assertEqual(properties(annotated)["actionId"], ("int", "42"))
+
+    def test_orders_items_and_keeps_plain_first_ground_on_tile_layer(self):
+        tagged = b"\x04" + pack("H", 42)
+
+        def tile(x, y, *items):
+            return node(5, pack("BB", x, y), *items)
+
+        upper = node(
+            4, pack("HHB", 0, 0, 7),
+            tile(7, 2, item(253, tagged)),
+            tile(6, 2, item(253, tagged)),
+            tile(4, 2, item(100), item(253)),
+            tile(3, 2, item(100), item(253), item(254, tagged), item(100)),
+            tile(8, 1, item(253)),
+            tile(5, 2, item(100, tagged)),
+        )
+        lower = node(4, pack("HHB", 0, 0, 8), tile(1, 1, item(100)))
+        self.map.write_bytes(file_map(b"", upper, lower))
+        code, stdout, stderr = self.run_cli()
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("11 placed items (8 tile objects)", stdout)
+
+        root = ET.parse(self.output / "fixture.tmx").getroot()
+        upper, lower = root.find("group[@name='Z=7']"), root.find("group[@name='Z=8']")
+        self.assertEqual([layer.attrib["name"] for layer in upper if layer.tag != "properties"],
+                         ["Ground", "Items"])
+        self.assertIsNone(lower.find("objectgroup[@name='Items']"))
+        ground = upper.find("layer[@name='Ground']/data/chunk")
+        gids = struct.unpack("<256I", zlib.decompress(base64.b64decode(ground.text)))
+        self.assertEqual([index for index, gid in enumerate(gids) if gid], [35, 36])
+
+        items = upper.find("objectgroup[@name='Items']")
+        self.assertEqual(items.attrib["draworder"], "index")
+        order = [
+            (int(properties(obj)["stackLevel"][1]), int(obj.attrib["x"]) // 32,
+             int(obj.attrib["y"]) // 32 - 1)
+            for obj in items.findall("object")
+        ]
+        self.assertEqual(order, [
+            (0, 5, 2),
+            (1, 8, 1), (1, 3, 2), (1, 4, 2), (1, 7, 2), (1, 6, 2),
+            (2, 3, 2), (3, 3, 2),
+        ])
 
     def test_diagnostics_for_missing_assets_and_companions(self):
         self.map.write_bytes(file_map(b"\x0b" + string("missing.xml")))
