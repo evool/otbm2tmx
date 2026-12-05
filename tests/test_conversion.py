@@ -194,6 +194,60 @@ class ConversionTest(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertEqual(list(self.directory.glob(".otbm2tmx-*")), [])
 
+    def test_exports_animation_for_each_variant_and_uses_base_gids(self):
+        ground = pack("BHB7BH", 0, 150, 255, 1, 1, 1, 1, 1, 1, 1, 1)
+        # Two side-by-side sprites per variant, with frame 2 repeating frame 0.
+        chest = pack(
+            "BHHB8B12H", 24, 4, 8, 255, 2, 1, 64, 1, 2, 1, 1, 3,
+            1, 2, 2, 1,
+            2, 1, 1, 2,
+            1, 2, 2, 1,
+        )
+        self.dat.write_bytes(pack("IHHHH", 0x4C2C7993, 101, 0, 0, 0) + ground + chest)
+        normal_tiles = [node(5, pack("BBBH", x, 0, 9, 100), item(253)) for x in (0, 1)]
+        object_tile = node(5, pack("BBBH", 2, 0, 9, 100), item(253, b"\x04" + pack("H", 42)))
+        self.map.write_bytes(
+            file_map(b"", node(4, pack("HHB", 0, 0, 7), *normal_tiles, object_tile))
+        )
+        code, _, stderr = self.run_cli()
+        self.assertEqual(code, 0, stderr)
+
+        root = ET.parse(self.output / "fixture.tmx").getroot()
+        animated_link, ground_link = root.findall("tileset")
+        tsx = ET.parse(self.output / animated_link.attrib["source"]).getroot()
+        tile_defs = tsx.findall("tile")
+        self.assertEqual(tsx.attrib["tilecount"], "6")
+        self.assertEqual([int(tile.attrib["id"]) for tile in tile_defs], list(range(6)))
+        self.assertEqual(int(ground_link.attrib["firstgid"]), 7)
+        self.assertEqual(tsx.find("tileoffset").attrib, {"x": "-36", "y": "-8"})
+        ground_tsx = ET.parse(self.output / ground_link.attrib["source"]).getroot()
+        self.assertIsNone(ground_tsx.find("tile/animation"))
+
+        images = []
+        for variant, base in enumerate(tile_defs[:2]):
+            self.assertEqual(properties(base)["serverId"], ("int", "253"))
+            self.assertEqual(properties(base)["clientId"], ("int", "101"))
+            frames = base.findall("animation/frame")
+            frame_ids = [int(frame.attrib["tileid"]) for frame in frames]
+            self.assertEqual(frame_ids, [variant, 2 + variant * 2, 3 + variant * 2])
+            self.assertEqual([frame.attrib["duration"] for frame in frames], ["500"] * 3)
+            cycle = []
+            for frame_id in frame_ids:
+                image = tile_defs[frame_id].find("image")
+                self.assertEqual((image.attrib["width"], image.attrib["height"]), ("64", "32"))
+                cycle.append((self.output / image.attrib["source"]).read_bytes())
+            images.append(cycle)
+        self.assertNotEqual(images[0][0], images[0][1])
+        self.assertEqual(images[0][0], images[0][2])
+        self.assertEqual(images[1], [images[0][1], images[0][0], images[0][1]])
+
+        chunk = root.find(".//layer[@name='Stack 1']/data/chunk")
+        gids = struct.unpack("<256I", zlib.decompress(base64.b64decode(chunk.text)))
+        obj = root.find(".//object[@name='Item 253']")
+        self.assertEqual(gids[:3], (1, 2, 0))
+        self.assertEqual(int(obj.attrib["gid"]), gids[0])
+        self.assertEqual(properties(obj)["actionId"], ("int", "42"))
+
     def test_diagnostics_for_missing_assets_and_companions(self):
         self.map.write_bytes(file_map(b"\x0b" + string("missing.xml")))
         code, _, stderr = self.run_cli("--spawns", str(self.directory / "explicit.xml"))

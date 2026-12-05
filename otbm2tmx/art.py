@@ -70,6 +70,7 @@ class Appearance:
     displacement: tuple[int, int]
     flags: frozenset[int]
     sprites: tuple[int, ...]
+    frame_count: int = 1
 
     @property
     def size(self) -> tuple[int, int]:
@@ -102,11 +103,11 @@ class Appearance:
         x, y, z = position
         return (x % nx, y % ny, z % nz)
 
-    def frame(self, variant: Position) -> tuple[int, ...]:
+    def frame(self, variant: Position, frame_index: int = 0) -> tuple[int, ...]:
         x, y, z = variant
-        nx, ny, _ = self.patterns
+        nx, ny, nz = self.patterns
         pieces = self.columns * self.rows * self.layers
-        start = ((z * ny + y) * nx + x) * pieces
+        start = (((frame_index * nz + z) * ny + y) * nx + x) * pieces
         return self.sprites[start:start + pieces]
 
 
@@ -155,7 +156,8 @@ def load_appearances(path: Path) -> dict[int, Appearance]:
             if category == "item":
                 sprites = reader.unpack(f"{size}H")
                 appearances[client_id] = Appearance(
-                    columns, rows, layers, (x, y, z), displacement, frozenset(flags), sprites
+                    columns, rows, layers, (x, y, z), displacement, frozenset(flags), sprites,
+                    frame_count=frames,
                 )
             else:
                 reader.skip(size * 2)
@@ -209,11 +211,13 @@ class Sprites:
         self.decoded[sprite_id] = result
         return result
 
-    def composite(self, appearance: Appearance, variant: Position) -> bytes:
+    def composite(
+        self, appearance: Appearance, variant: Position, frame_index: int = 0
+    ) -> bytes:
         width, height = appearance.size
         result = bytearray(width * height * 4)
         pieces_per_layer = appearance.columns * appearance.rows
-        for index, sprite_id in enumerate(appearance.frame(variant)):
+        for index, sprite_id in enumerate(appearance.frame(variant, frame_index)):
             pixels = self.get(sprite_id)
             piece_y, piece_x = divmod(index % pieces_per_layer, appearance.columns)
             x = (appearance.columns - 1 - piece_x) * TILE_SIZE

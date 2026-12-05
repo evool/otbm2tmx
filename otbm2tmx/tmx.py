@@ -17,6 +17,9 @@ from .otbm import Item, Location, MapData, Position, Properties
 
 CHUNK_SIZE = 16
 CHUNK_FORMAT = f"<{CHUNK_SIZE * CHUNK_SIZE}I"
+# Classic DAT files store frame counts without per-frame durations.
+FRAME_DURATION_MS = 500
+TileRecord = tuple[int, Appearance, CatalogItem, Position]
 
 
 def xml_text(value: str) -> str:
@@ -106,7 +109,7 @@ class TileGraphics:
         self.path = path
         self.sprites = sprites
         self.graphics: dict[tuple[int, Position], Graphic] = {}
-        self.groups: dict[tuple[int, int], list[tuple[int, Appearance, CatalogItem, Position]]] = {}
+        self.groups: dict[tuple[int, int], list[TileRecord]] = {}
 
     def collect(
         self, item: Item, entry: CatalogItem, appearance: Appearance, position: Position,
@@ -121,6 +124,32 @@ class TileGraphics:
             )
         return self.graphics[key]
 
+    def make_tile(
+        self, tile_id: int, record: TileRecord, frame_index: int, written_images: set[str]
+    ) -> ET.Element:
+        server, appearance, entry, variant = record
+        suffix = "-".join(map(str, variant))
+        if frame_index:
+            suffix += f"-f{frame_index}"
+        image = f"{entry.client_id}-{suffix}.png"
+        if image not in written_images:
+            try:
+                rgba = self.sprites.composite(appearance, variant, frame_index)
+            except FormatError as exc:
+                raise FormatError(
+                    f"item {server} (client ID {entry.client_id}), "
+                    f"frame {frame_index + 1}: {exc}"
+                ) from exc
+            write_png(self.path / "tiles" / image, appearance.size, rgba)
+            written_images.add(image)
+        tile = ET.Element("tile", id=str(tile_id))
+        if frame_index == 0:
+            write_properties(tile, {"serverId": server, "clientId": entry.client_id})
+        width, height = appearance.size
+        ET.SubElement(tile, "image", source=f"tiles/{image}",
+                      width=str(width), height=str(height))
+        return tile
+
     def write(self, root: ET.Element):
         images = self.path / "tiles"
         images.mkdir()
@@ -131,36 +160,37 @@ class TileGraphics:
             name = f"tiles-{number:02}"
             filename = f"{name}.tsx"
             records.sort(key=lambda record: (record[0], record[3]))
+            tile_count = sum(appearance.frame_count for _, appearance, _, _ in records)
             tileset = ET.Element(
                 "tileset", version="1.10", name=name, columns="0",
                 tilewidth=str(max(record[1].size[0] for record in records)),
                 tileheight=str(max(record[1].size[1] for record in records)),
-                tilecount=str(len(records)), objectalignment="bottomleft",
+                tilecount=str(tile_count), objectalignment="bottomleft",
             )
             if offset != (0, 0):
                 ET.SubElement(tileset, "tileoffset", x=str(offset[0]), y=str(offset[1]))
             ET.SubElement(tileset, "grid", orientation="orthogonal", width="1", height="1")
-            for tile_id, (server, appearance, entry, variant) in enumerate(records):
+            frame_tiles = []
+            for tile_id, record in enumerate(records):
+                server, appearance, _, variant = record
                 self.graphics[server, variant].gid = first_gid + tile_id
-                suffix = "-".join(map(str, variant))
-                image = f"{entry.client_id}-{suffix}.png"
-                if image not in written_images:
-                    try:
-                        rgba = self.sprites.composite(appearance, variant)
-                    except FormatError as exc:
-                        raise FormatError(
-                            f"item {server} (client ID {entry.client_id}): {exc}"
-                        ) from exc
-                    write_png(images / image, appearance.size, rgba)
-                    written_images.add(image)
-                tile = ET.SubElement(tileset, "tile", id=str(tile_id))
-                write_properties(tile, {"serverId": server, "clientId": entry.client_id})
-                width, height = appearance.size
-                ET.SubElement(tile, "image", source=f"tiles/{image}",
-                              width=str(width), height=str(height))
+                tile = self.make_tile(tile_id, record, 0, written_images)
+                tileset.append(tile)
+                if appearance.frame_count > 1:
+                    animation = ET.SubElement(tile, "animation")
+                    ET.SubElement(animation, "frame", tileid=str(tile_id),
+                                  duration=str(FRAME_DURATION_MS))
+                    for frame_index in range(1, appearance.frame_count):
+                        frame_id = len(records) + len(frame_tiles)
+                        frame_tiles.append(
+                            self.make_tile(frame_id, record, frame_index, written_images)
+                        )
+                        ET.SubElement(animation, "frame", tileid=str(frame_id),
+                                      duration=str(FRAME_DURATION_MS))
+            tileset.extend(frame_tiles)
             write_xml(self.path / filename, tileset)
             ET.SubElement(root, "tileset", firstgid=str(first_gid), source=filename)
-            first_gid += len(records)
+            first_gid += tile_count
 
 
 class MapWriter:

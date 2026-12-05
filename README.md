@@ -25,6 +25,7 @@ The converter looks for the spawn and house XML filenames from the OTBM header n
 
 - All floors use the source tile coordinates on a 32 × 32 pixel grid. The Layers panel groups them by `Z`, with smaller `Z` values above larger ones. The converter initially shows floor 7 when present, otherwise the floor with the most tiles.
 - Paint the `Ground` and `Stack N` tile layers as usual. Items carrying instance data are tile objects in the corresponding `Ground items` or `Stack N items` object layer. Select the object to edit its Custom Properties. To move it by one tile, use Shift plus an arrow key with the Select Objects tool.
+- Multi-frame Tibia artwork plays in a loop at 500 ms per frame, matching the classic Remere’s Map Editor default. Use **View → Show Tile Animations** in Tiled to toggle the preview.
 - Toggle `Spawn areas`, `Creatures`, `Towns`, `Waypoints`, `House entries` and `Tile metadata` in the Layers panel when they are present. These overlays start hidden. Spawn areas are squares centered on the source cell. Creature positions use the spawn center plus the XML X and Y offsets. The `spawn` property references the area object.
 
 | Where | Properties |
@@ -36,7 +37,7 @@ The converter looks for the spawn and house XML filenames from the OTBM header n
 | Tile metadata point | `tileFlags` stores the original bit mask and `houseId` stores house membership, where present. Empty source tiles also get a point. |
 | Map | Original dimensions, descriptions, catalog version, and `housesWithoutEntry` JSON for house records without an entry position |
 
-Values outside Tiled's signed 32-bit integer range are stored as decimal strings. The export uses the first animation frame. Tiled draws the tile-object layer above the tile layer at the same stack level, so oversized graphics that overlap across cells can render in a different order than in the source editor.
+Values outside Tiled's signed 32-bit integer range are stored as decimal strings. Tiled draws the tile-object layer above the tile layer at the same stack level, so oversized graphics that overlap across cells can render in a different order than in the source editor.
 
 ## Run the tests
 
