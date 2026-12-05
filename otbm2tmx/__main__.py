@@ -18,13 +18,22 @@ def parse_args(argv: list[str] | None):
         prog="otbm2tmx", description="Convert an OTBM v2 map with Tibia 8.60 art to Tiled."
     )
     parser.add_argument("map", type=Path, help="input OTBM map")
-    parser.add_argument("--items-otb", required=True, type=Path, help="matching items.otb")
-    parser.add_argument("--dat", required=True, type=Path, help="classic Tibia.dat")
-    parser.add_argument("--spr", required=True, type=Path, help="classic Tibia.spr")
+    parser.add_argument("--items-otb", required=True, type=Path, help="matching local items.otb")
+    parser.add_argument("--client-dir", type=Path, help="directory containing Tibia.dat and Tibia.spr")
+    parser.add_argument("--dat", type=Path, help="classic Tibia.dat (use with --spr)")
+    parser.add_argument("--spr", type=Path, help="classic Tibia.spr (use with --dat)")
     parser.add_argument("--output", required=True, type=Path, help="new output directory")
     parser.add_argument("--spawns", type=Path, help="override the map's spawn XML file")
     parser.add_argument("--houses", type=Path, help="override the map's house XML file")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.client_dir is not None:
+        if args.dat is not None or args.spr is not None:
+            parser.error("--client-dir cannot be combined with --dat or --spr")
+        args.dat = args.client_dir / "Tibia.dat"
+        args.spr = args.client_dir / "Tibia.spr"
+    elif args.dat is None or args.spr is None:
+        parser.error("provide --client-dir or both --dat and --spr")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

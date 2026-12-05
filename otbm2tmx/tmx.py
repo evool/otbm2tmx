@@ -263,7 +263,7 @@ class MapWriter:
                     ensure_ascii=False, separators=(",", ":"),
                 )
             width, height = graphic.size
-            name = f"Item {item.server_id}" if has_instance_data else ""
+            name = self.catalog[item.server_id].name or f"Item {item.server_id}"
             obj = self.make_object(
                 name, "Item", x * TILE_SIZE, (y + 1) * TILE_SIZE,
                 gid=str(graphic.gid), width=str(width), height=str(height),

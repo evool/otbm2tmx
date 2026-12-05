@@ -41,14 +41,17 @@ def file_map(header, *nodes):
     return b"OTBM" + node(0, pack("IHHII", 2, 600, 600, 3, 20), node(2, header, *nodes))
 
 
-def catalog_item(group, server_id, client_id):
-    return node(group, pack("IBHHBHH", 0, 0x10, 2, server_id, 0x11, 2, client_id))
+def catalog_item(group, server_id, client_id, name=b""):
+    data = pack("IBHHBHH", 0, 0x10, 2, server_id, 0x11, 2, client_id)
+    if name:
+        data += pack("BH", 0x12, len(name)) + name
+    return node(group, data)
 
 
-def fixture_catalog():
+def fixture_catalog(chest_name=b""):
     version = pack("IBHIII", 0, 1, 140, 3, 20, 1) + bytes(128)
     return b"OTBI" + node(0, version, catalog_item(1, 100, 100),
-                          catalog_item(2, 253, 101), catalog_item(0, 254, 102))
+                          catalog_item(2, 253, 101, chest_name), catalog_item(0, 254, 102))
 
 
 def fixture_dat():
@@ -88,10 +91,14 @@ class ConversionTest(unittest.TestCase):
         self.dat.write_bytes(fixture_dat())
         self.spr.write_bytes(fixture_spr())
 
-    def run_cli(self, *overrides):
+    def run_cli(self, *overrides, client_dir=None):
+        if client_dir is None:
+            client_args = ["--dat", str(self.dat), "--spr", str(self.spr)]
+        else:
+            client_args = ["--client-dir", str(client_dir)]
         arguments = [
-            str(self.map), "--items-otb", str(self.otb), "--dat", str(self.dat),
-            "--spr", str(self.spr), "--output", str(self.output), *overrides,
+            str(self.map), "--items-otb", str(self.otb), *client_args,
+            "--output", str(self.output), *overrides,
         ]
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -135,7 +142,7 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual((lower.get("name"), lower.get("visible")), ("Z=8", "0"))
         self.assertEqual([layer.get("name") for layer in level if layer.tag != "properties"][:2],
                          ["Ground", "Items"])
-        chest = level.find(".//object[@name='Item 253']")
+        chest = level.find(".//object[@name='Item 253'][@x='8224']")
         self.assertEqual((chest.get("x"), chest.get("y")), ("8224", "16480"))
         self.assertEqual((chest.get("width"), chest.get("height")), ("64", "32"))
         props = properties(chest)
@@ -177,6 +184,33 @@ class ConversionTest(unittest.TestCase):
         self.assertIsNotNone(level.find(".//object[@type='Town']"))
         self.assertIsNotNone(lower.find(".//object[@type='Waypoint']"))
         self.assertEqual(json.loads(properties(root)["housesWithoutEntry"][1])[0]["houseId"], 501)
+
+    def test_client_directory_and_catalog_object_names(self):
+        client = self.directory / "Client folder"
+        client.mkdir()
+        (client / "Tibia.dat").write_bytes(fixture_dat())
+        (client / "Tibia.spr").write_bytes(fixture_spr())
+        self.otb.write_bytes(fixture_catalog(b"Chest & crate\0"))
+        tile = node(5, pack("BB", 1, 2), item(253), item(254))
+        self.map.write_bytes(file_map(b"", node(4, pack("HHB", 0, 0, 7), tile)))
+        code, _, stderr = self.run_cli(client_dir=client)
+        self.assertEqual(code, 0, stderr)
+        root = ET.parse(self.output / "fixture.tmx").getroot()
+        objects = root.findall(".//objectgroup[@name='Items']/object")
+        self.assertEqual([obj.get("name") for obj in objects], ["Chest & crate", "Item 254"])
+
+    def test_rejects_mixed_and_incomplete_client_options(self):
+        base = [str(self.map), "--items-otb", str(self.otb), "--output", str(self.output)]
+        for extra, error in [
+            (["--client-dir", str(self.directory), "--spr", str(self.spr)], "cannot be combined"),
+            (["--dat", str(self.dat)], "provide --client-dir or both --dat and --spr"),
+        ]:
+            output = io.StringIO()
+            with self.subTest(extra=extra), redirect_stderr(output):
+                with self.assertRaises(SystemExit) as exc:
+                    main([*base, *extra])
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn(error, output.getvalue())
 
     def test_refuses_existing_output_and_rolls_back_bad_art(self):
         self.map.write_bytes(file_map(b"", node(4, pack("HHB", 0, 0, 7),

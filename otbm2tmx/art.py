@@ -19,6 +19,7 @@ TRANSPARENT_SPRITE = bytes(TILE_SIZE * TILE_SIZE * 4)
 class CatalogItem:
     client_id: int
     is_ground: bool
+    name: str = ""
 
 
 def load_catalog(path: Path, expected_version: tuple[int, int]) -> dict[int, CatalogItem]:
@@ -43,8 +44,12 @@ def load_catalog(path: Path, expected_version: tuple[int, int]) -> dict[int, Cat
             raise reader.error("unexpected item catalog child node")
         reader.skip(4)  # item flags
         server_id = client_id = 0
+        name = ""
         while reader:
             tag = reader.u8()
+            if tag == 0x12:  # Length-prefixed item name.
+                name = reader.string().partition("\0")[0].strip()
+                continue
             size = reader.u16()
             if tag in (0x10, 0x11):
                 if size != 2:
@@ -57,7 +62,7 @@ def load_catalog(path: Path, expected_version: tuple[int, int]) -> dict[int, Cat
                 reader.skip(size)
         if server_id == 0 or server_id in catalog:
             raise reader.error(f"missing or duplicate server ID {server_id}")
-        catalog[server_id] = CatalogItem(client_id, is_ground=node.kind == 1)
+        catalog[server_id] = CatalogItem(client_id, is_ground=node.kind == 1, name=name)
     return catalog
 
 
