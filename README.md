@@ -23,7 +23,7 @@ The converter looks for the spawn and house XML filenames from the OTBM header n
 
 ## Work with the map in Tiled
 
-- All floors use the source tile coordinates on a 32 × 32 pixel grid. The Layers panel groups them by `Z`. The converter initially shows floor 7 when present, otherwise the floor with the most tiles.
+- All floors use the source tile coordinates on a 32 × 32 pixel grid. The Layers panel groups them by `Z`, with smaller `Z` values above larger ones. The converter initially shows floor 7 when present, otherwise the floor with the most tiles.
 - Paint the `Ground` and `Stack N` tile layers as usual. Items carrying instance data are tile objects in the corresponding `Ground items` or `Stack N items` object layer. Select the object to edit its Custom Properties. To move it by one tile, use Shift plus an arrow key with the Select Objects tool.
 - Toggle `Spawn areas`, `Creatures`, `Towns`, `Waypoints`, `House entries` and `Tile metadata` in the Layers panel when they are present. These overlays start hidden. Spawn areas are squares centered on the source cell. Creature positions use the spawn center plus the XML X and Y offsets. The `spawn` property references the area object.
 

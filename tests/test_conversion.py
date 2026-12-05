@@ -129,7 +129,8 @@ class ConversionTest(unittest.TestCase):
         self.assertIn("item 253 at (257, 514, 7)", stderr)
 
         root = ET.parse(self.output / "fixture.tmx").getroot()
-        level, lower = root.findall("group")
+        # Tiled draws the later group on top when both floors are visible.
+        lower, level = root.findall("group")
         self.assertEqual((level.get("name"), level.get("visible")), ("Z=7", "1"))
         self.assertEqual((lower.get("name"), lower.get("visible")), ("Z=8", "0"))
         self.assertEqual([layer.get("name") for layer in level if layer.tag != "properties"][:5],

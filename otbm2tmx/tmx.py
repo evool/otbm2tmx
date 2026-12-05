@@ -335,7 +335,8 @@ class MapWriter:
             visible_z = 7 if 7 in self.floors else min(
                 self.floors, key=lambda z: (-self.floors[z].tile_count, z)
             )
-            for z, floor in sorted(self.floors.items()):
+            # TMX draws later groups above earlier ones. Smaller OTBM Z is higher.
+            for z, floor in sorted(self.floors.items(), reverse=True):
                 self.write_floor(root, z, floor, z == visible_z)
         root.attrib["nextlayerid"] = str(next(self.layer_ids))
         root.attrib["nextobjectid"] = str(next(self.object_ids))
