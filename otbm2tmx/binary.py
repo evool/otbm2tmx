@@ -53,8 +53,8 @@ class Reader:
     def u32(self) -> int:
         return self.unpack("I")[0]
 
-    def string(self) -> str:
-        data = self.read(self.u16())
+    def string(self, *, long: bool = False) -> str:
+        data = self.read(self.u32() if long else self.u16())
         try:
             return data.decode("utf-8")
         except UnicodeDecodeError:

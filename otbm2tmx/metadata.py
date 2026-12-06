@@ -1,4 +1,4 @@
-"""Read the spawn and house files referenced by an OTBM map."""
+"""Read the spawn, house and zone files referenced by an OTBM map."""
 
 import ntpath
 from dataclasses import dataclass, field
@@ -32,13 +32,14 @@ def companion_path(
     return path
 
 
-def xml_root(path: Path, name: str) -> ET.Element:
+def xml_root(path: Path, *names: str) -> ET.Element:
     try:
         root = ET.parse(path).getroot()
     except ET.ParseError as exc:
         raise FormatError(f"{path}: {exc}") from exc
-    if root.tag != name:
-        raise FormatError(f"{path}: expected <{name}> root")
+    if root.tag not in names:
+        expected = " or ".join(f"<{name}>" for name in names)
+        raise FormatError(f"{path}: expected {expected} root")
     return root
 
 
@@ -56,34 +57,62 @@ def integer(path: Path, node: ET.Element, key: str, minimum: int, maximum: int) 
 
 def load_spawns(path: Path, warn: Warn) -> list[Spawn]:
     result = []
-    for node in xml_root(path, "spawns"):
-        if node.tag != "spawn":
-            warn(f"{path}: ignoring unsupported <{node.tag}> in <spawns>")
+    root = xml_root(path, "spawns", "monsters", "npcs")
+    split = root.tag != "spawns"
+    area_tag, creature_tags = {
+        "spawns": ("spawn", ("monster", "npc")),
+        "monsters": ("monster", ("monster",)),
+        "npcs": ("npc", ("npc",)),
+    }[root.tag]
+    for node in root:
+        if node.tag != area_tag:
+            warn(f"{path}: ignoring unsupported <{node.tag}> in <{root.tag}>")
             continue
         x = integer(path, node, "centerx", 0, 65535)
         y = integer(path, node, "centery", 0, 65535)
         z = integer(path, node, "centerz", 0, 255)
-        radius = integer(path, node, "radius", 1, 65535)
+        if split:
+            radius = integer(path, node, "radius", -1, 65535) if "radius" in node.attrib else -1
+        else:
+            radius = integer(path, node, "radius", 1, 65535)
         spawn = Spawn(Location((x, y, z), "", "Spawn", {"radius": radius}))
         for creature in node:
-            if creature.tag not in ("monster", "npc"):
+            if creature.tag not in creature_tags:
                 warn(f"{path}: ignoring unsupported <{creature.tag}> in spawn at {(x, y, z)}")
                 continue
             name = creature.get("name", "")
             if not name.strip():
                 raise FormatError(f"{path}: unnamed <{creature.tag}> at spawn {(x, y, z)}")
+            source_z = integer(path, creature, "z", 0, 255) if "z" in creature.attrib else z
             position = (
                 x + integer(path, creature, "x", -x, 65535 - x),
                 y + integer(path, creature, "y", -y, 65535 - y),
-                integer(path, creature, "z", 0, 255) if "z" in creature.attrib else z,
+                z if split else source_z,
             )
             properties: Properties = {}
             for key, name_in_tmx in (("spawntime", "spawnTime"), ("direction", "direction")):
                 if key in creature.attrib:
                     properties[name_in_tmx] = integer(path, creature, key, 0, 2**31 - 1)
+            if split and "weight" in creature.attrib:
+                properties["weight"] = integer(path, creature, "weight", 0, 2**32 - 1)
+            if split and source_z != z:
+                properties["sourceZ"] = source_z
             kind = "Monster" if creature.tag == "monster" else "NPC"
             spawn.creatures.append(Location(position, name, kind, properties))
         result.append(spawn)
+    return result
+
+
+def load_zones(path: Path, warn: Warn) -> dict[int, str]:
+    result = {}
+    for node in xml_root(path, "zones"):
+        if node.tag != "zone":
+            warn(f"{path}: ignoring unsupported <{node.tag}> in <zones>")
+            continue
+        zone_id = integer(path, node, "zoneid", 1, 65535)
+        if zone_id in result:
+            raise FormatError(f"{path}: duplicate zone ID {zone_id}")
+        result[zone_id] = node.get("name", "")
     return result
 
 

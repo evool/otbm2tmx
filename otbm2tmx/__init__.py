@@ -1,1 +1,1 @@
-"""Convert classic OpenTibia maps to Tiled."""
+"""Convert OpenTibia maps to Tiled."""

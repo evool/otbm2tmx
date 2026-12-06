@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 
 from .art import (
     DISPLACEMENT, GROUND, GROUND_BORDER, HOOK_EAST, HOOK_SOUTH, ON_BOTTOM, ON_TOP, TILE_SIZE,
-    Appearance, CatalogItem, Sprites, write_png,
+    Appearance, CatalogItem, FrameRenderer, write_png,
 )
 from .binary import FormatError
 from .metadata import Spawn
@@ -20,8 +20,7 @@ from .otbm import Item, Location, MapData, Position, Properties
 
 CHUNK_SIZE = 16
 CHUNK_FORMAT = f"<{CHUNK_SIZE * CHUNK_SIZE}I"
-# Classic DAT files store frame counts without per-frame durations.
-FRAME_DURATION_MS = 500
+REFERENCE_Z = 7
 TileRecord = tuple[int, Appearance, CatalogItem, Position]
 OTB_FLAG_PROPERTIES = {
     "blockSolid": 1 << 0,
@@ -101,8 +100,8 @@ def tile_properties(record: TileRecord) -> Properties:
             separators=(",", ":"),
         ),
     }
-    if entry.name:
-        properties["itemName"] = entry.name
+    if entry.name or appearance.name:
+        properties["itemName"] = entry.name or appearance.name
     if entry.top_order is not None:
         properties["otbTopOrder"] = entry.top_order
     if appearance.ground_speed is not None:
@@ -165,21 +164,23 @@ class ExportStats:
 class TileGraphics:
     """Collect used appearances and assign GIDs in contiguous tileset ranges."""
 
-    def __init__(self, path: Path, sprites: Sprites):
+    def __init__(self, path: Path, sprites: FrameRenderer):
         self.path = path
         self.sprites = sprites
-        self.graphics: dict[tuple[int, Position], Graphic] = {}
+        self.graphics: dict[tuple[int, Position, tuple[int, int]], Graphic] = {}
         self.groups: dict[tuple[int, int], list[TileRecord]] = {}
 
     def collect(
         self, item: Item, entry: CatalogItem, appearance: Appearance, position: Position,
-        hooks: set[int],
+        hooks: set[int], elevation: int,
     ):
         variant = appearance.variant(item, position, hooks)
-        key = (item.server_id, variant)
+        dx, dy = appearance.displacement
+        offset = (-dx - elevation, -dy - elevation)
+        key = (item.server_id, variant, offset)
         if key not in self.graphics:
             self.graphics[key] = Graphic(0, appearance.size)
-            self.groups.setdefault(appearance.offset, []).append(
+            self.groups.setdefault(offset, []).append(
                 (item.server_id, appearance, entry, variant)
             )
         return self.graphics[key]
@@ -225,7 +226,7 @@ class TileGraphics:
                 "tileset", version="1.10", name=name, columns="0",
                 tilewidth=str(max(record[1].size[0] for record in records)),
                 tileheight=str(max(record[1].size[1] for record in records)),
-                tilecount=str(tile_count), objectalignment="bottomleft",
+                tilecount=str(tile_count), objectalignment="bottomright",
             )
             if offset != (0, 0):
                 ET.SubElement(tileset, "tileoffset", x=str(offset[0]), y=str(offset[1]))
@@ -233,20 +234,20 @@ class TileGraphics:
             frame_tiles = []
             for tile_id, record in enumerate(records):
                 server, appearance, _, variant = record
-                self.graphics[server, variant].gid = first_gid + tile_id
+                self.graphics[server, variant, offset].gid = first_gid + tile_id
                 tile = self.make_tile(tile_id, record, 0, written_images)
                 tileset.append(tile)
                 if appearance.frame_count > 1:
                     animation = ET.SubElement(tile, "animation")
                     ET.SubElement(animation, "frame", tileid=str(tile_id),
-                                  duration=str(FRAME_DURATION_MS))
+                                  duration=str(appearance.frame_duration(0)))
                     for frame_index in range(1, appearance.frame_count):
                         frame_id = len(records) + len(frame_tiles)
                         frame_tiles.append(
                             self.make_tile(frame_id, record, frame_index, written_images)
                         )
                         ET.SubElement(animation, "frame", tileid=str(frame_id),
-                                      duration=str(FRAME_DURATION_MS))
+                                      duration=str(appearance.frame_duration(frame_index)))
             tileset.extend(frame_tiles)
             write_xml(self.path / filename, tileset)
             ET.SubElement(root, "tileset", firstgid=str(first_gid), source=filename)
@@ -256,11 +257,14 @@ class TileGraphics:
 class MapWriter:
     def __init__(
         self, source: Path, output: Path, catalog: dict[int, CatalogItem],
-        appearances: dict[int, Appearance], sprites: Sprites,
+        appearances: dict[int, Appearance], sprites: FrameRenderer, *,
+        appearance_file: str = "Tibia.dat", direct_ids: bool = False,
     ):
         self.source = source
         self.catalog = catalog
         self.appearances = appearances
+        self.appearance_file = appearance_file
+        self.direct_ids = direct_ids
         self.graphics = TileGraphics(output, sprites)
         self.floors: dict[int, Floor] = {}
         self.object_ids = count(1)
@@ -270,12 +274,13 @@ class MapWriter:
     def appearance(self, item: Item, position: Position) -> tuple[CatalogItem, Appearance]:
         entry = self.catalog.get(item.server_id)
         if entry is None:
-            raise FormatError(f"{self.source}: no items.otb entry for item {item.server_id} "
+            catalog_name = self.appearance_file if self.direct_ids else "items.otb"
+            raise FormatError(f"{self.source}: no {catalog_name} entry for item {item.server_id} "
                               f"at {position}")
         appearance = self.appearances.get(entry.client_id)
         if appearance is None:
             raise FormatError(f"{self.source}: item {item.server_id} at {position} refers to "
-                              f"missing Tibia.dat item {entry.client_id}")
+                              f"missing {self.appearance_file} item {entry.client_id}")
         return entry, appearance
 
     def contents(self, item: Item, position: Position) -> dict:
@@ -294,13 +299,15 @@ class MapWriter:
             z = tile.position[2]
             floor = self.floors.setdefault(z, Floor())
             floor.tile_count += 1
-            if tile.flags or tile.house_id or not tile.items:
+            if tile.flags or tile.house_id or tile.zone_ids or not tile.items:
                 properties = {
                     "tileFlags": tile.flags,
                     **{name: bool(tile.flags & mask) for name, mask in TILE_FLAG_PROPERTIES.items()},
                 }
                 if tile.house_id:
                     properties["houseId"] = tile.house_id
+                if tile.zone_ids:
+                    properties["zoneIds"] = json.dumps(tile.zone_ids)
                 self.add_location("Tile metadata", Location(tile.position, "", "Tile", properties))
             if not tile.items:
                 continue
@@ -308,9 +315,12 @@ class MapWriter:
             hooks = {flag for _, appearance in definitions for flag in appearance.flags
                      if flag in (HOOK_EAST, HOOK_SOUTH)}
             start = 0 if definitions[0][0].is_ground else 1
+            elevation = 0
             for depth, (item, (entry, appearance)) in enumerate(zip(tile.items, definitions), start):
-                graphic = self.graphics.collect(item, entry, appearance, tile.position, hooks)
+                graphic = self.graphics.collect(item, entry, appearance, tile.position, hooks, elevation)
                 placements.append((floor, tile.position, depth, item, graphic, appearance))
+                # RME raises the next item by the draw height of the current one.
+                elevation += appearance.elevation or 0
         self.stats.tiles = len(data.tiles)
         self.stats.placed_items = len(placements)
         return placements
@@ -319,7 +329,8 @@ class MapWriter:
         for floor, position, depth, item, graphic, appearance in placements:
             x, y, _ = position
             has_instance_data = bool(item.properties or item.contents)
-            if depth == 0 and not has_instance_data:
+            if (depth == 0 and not has_instance_data and graphic.size == (TILE_SIZE, TILE_SIZE)
+                    and appearance.displacement == (0, 0)):
                 floor.set_ground(x, y, graphic.gid)
                 continue
             properties = {**(item.properties or {}), "stackLevel": depth}
@@ -330,14 +341,15 @@ class MapWriter:
                 )
             width, height = graphic.size
             obj = self.make_object(
-                "", "Item", x * TILE_SIZE, (y + 1) * TILE_SIZE,
+                "", "Item", (x + 1) * TILE_SIZE, (y + 1) * TILE_SIZE,
                 gid=str(graphic.gid), width=str(width), height=str(height),
             )
             write_properties(obj, properties)
             # OTClient visits / diagonals in increasing X. The anchor stays on the source cell.
             # Servers prepend ordinary items when loading OTBM, so OTClient's reverse traversal
             # of the ordinary network stack draws those items in their original file order.
-            order = (x + y, x, item_draw_pass(appearance.flags), depth)
+            draw_pass = 0 if depth == 0 else item_draw_pass(appearance.flags)
+            order = (x + y, x, draw_pass, depth)
             floor.items.append((order, obj))
             self.stats.tile_objects += 1
 
@@ -350,7 +362,7 @@ class MapWriter:
         x, y, z = location.position
         floor = self.floors.setdefault(z, Floor())
         properties = {**location.properties, **extra}
-        if location.kind == "Spawn":
+        if location.kind == "Spawn" and location.properties["radius"] >= 0:
             radius = location.properties["radius"]
             extent = (radius * 2 + 1) * TILE_SIZE
             obj = self.make_object(
@@ -379,8 +391,9 @@ class MapWriter:
                 self.add_location("Creatures", creature, spawn=reference)
 
     def write_floor(self, root: ET.Element, z: int, floor: Floor, visible: bool):
+        offset = str((z - REFERENCE_Z) * TILE_SIZE)
         group = ET.SubElement(root, "group", id=str(next(self.layer_ids)), name=f"Z={z}",
-                              visible=str(int(visible)))
+                              visible=str(int(visible)), offsetx=offset, offsety=offset)
         write_properties(group, {"z": z})
         if floor.ground_chunks:
             layer = ET.SubElement(group, "layer", id=str(next(self.layer_ids)), name="Ground",
@@ -412,11 +425,15 @@ class MapWriter:
             tileheight=str(TILE_SIZE),
         )
         properties: Properties = {
-            "otbmVersion": 2, "otbmWidth": data.width, "otbmHeight": data.height,
+            "otbmVersion": data.version, "otbmWidth": data.width, "otbmHeight": data.height,
             "otbMajorVersion": data.items_version[0], "otbMinorVersion": data.items_version[1],
         }
         if data.descriptions:
             properties["description"] = "\n".join(data.descriptions)
+        if data.external_file:
+            properties["otbmExternalFile"] = data.external_file
+        if data.zones:
+            properties["zones"] = json.dumps(data.zones, ensure_ascii=False, sort_keys=True)
         if houses_without_entry:
             properties["housesWithoutEntry"] = json.dumps(houses_without_entry, ensure_ascii=False)
         write_properties(root, properties)
@@ -425,7 +442,7 @@ class MapWriter:
         self.graphics.write(root)
         self.put_tiles(placements)
         if self.floors:
-            visible_z = 7 if 7 in self.floors else min(
+            visible_z = REFERENCE_Z if REFERENCE_Z in self.floors else min(
                 self.floors, key=lambda z: (-self.floors[z].tile_count, z)
             )
             # TMX draws later groups above earlier ones. Smaller OTBM Z is higher.
