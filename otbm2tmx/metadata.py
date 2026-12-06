@@ -64,7 +64,7 @@ def load_spawns(path: Path, warn: Warn) -> list[Spawn]:
         y = integer(path, node, "centery", 0, 65535)
         z = integer(path, node, "centerz", 0, 255)
         radius = integer(path, node, "radius", 1, 65535)
-        spawn = Spawn(Location((x, y, z), "Spawn area", "Spawn", {"radius": radius}))
+        spawn = Spawn(Location((x, y, z), "", "Spawn", {"radius": radius}))
         for creature in node:
             if creature.tag not in ("monster", "npc"):
                 warn(f"{path}: ignoring unsupported <{creature.tag}> in spawn at {(x, y, z)}")

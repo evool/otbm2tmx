@@ -41,10 +41,12 @@ def file_map(header, *nodes):
     return b"OTBM" + node(0, pack("IHHII", 2, 600, 600, 3, 20), node(2, header, *nodes))
 
 
-def catalog_item(group, server_id, client_id, name=b""):
-    data = pack("IBHHBHH", 0, 0x10, 2, server_id, 0x11, 2, client_id)
+def catalog_item(group, server_id, client_id, name=b"", *, flags=0, top_order=None):
+    data = pack("IBHHBHH", flags, 0x10, 2, server_id, 0x11, 2, client_id)
     if name:
         data += pack("BH", 0x12, len(name)) + name
+    if top_order is not None:
+        data += pack("BHB", 0x2B, 1, top_order)
     return node(group, data)
 
 
@@ -112,10 +114,10 @@ class ConversionTest(unittest.TestCase):
         chest = item(253, b"\x04" + pack("H", 65534) + unknown,
                      item(253, b"\x0f\x02", item(254, b"\x06" + string("Note\n<&>"))))
         teleport = item(254, b"\x08" + pack("HHB", 45, 54, 6))
-        tile = node(14, pack("BBIBIBH", 1, 2, 500, 3, 0x80000000, 9, 100), chest, teleport)
+        tile = node(14, pack("BBIBIBH", 1, 2, 500, 3, 0x8000000D, 9, 100), chest, teleport)
         normal = node(5, pack("BBBH", 2, 2, 9, 100), item(253))
         area = node(4, pack("HHB", 256, 512, 7), tile, normal)
-        lower = node(4, pack("HHB", 256, 512, 8), node(5, pack("BBBH", 1, 2, 9, 100)))
+        lower = node(4, pack("HHB", 256, 512, 8), node(5, pack("BBBIBH", 1, 2, 3, 0x10, 9, 100)))
         towns = node(12, b"", node(13, pack("I", 3) + string("A town") + pack("HHB", 257, 514, 7)))
         landmarks = node(15, b"", node(16, string("A point") + pack("HHB", 257, 514, 8)))
         self.map.write_bytes(file_map(header, area, lower, towns, landmarks))
@@ -142,7 +144,7 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual((lower.get("name"), lower.get("visible")), ("Z=8", "0"))
         self.assertEqual([layer.get("name") for layer in level if layer.tag != "properties"][:2],
                          ["Ground", "Items"])
-        chest = level.find(".//object[@name='Item 253'][@x='8224']")
+        chest, teleport_object = level.findall("objectgroup[@name='Items']/object[@x='8224']")
         self.assertEqual((chest.get("x"), chest.get("y")), ("8224", "16480"))
         self.assertEqual((chest.get("width"), chest.get("height")), ("64", "32"))
         props = properties(chest)
@@ -152,8 +154,8 @@ class ConversionTest(unittest.TestCase):
         contents = json.loads(props["contents"][1])
         self.assertEqual(contents[0]["count"], 2)
         self.assertEqual(contents[0]["contents"][0]["text"], "Note\n<&>")
-        self.assertEqual(properties(level.find(".//object[@name='Item 254']"))["destinationY"],
-                         ("int", "54"))
+        self.assertEqual(properties(teleport_object)["destinationY"], ("int", "54"))
+        self.assertEqual(teleport_object.get("name"), "")
 
         ground = level.find("layer[@name='Ground']/data/chunk")
         self.assertEqual((ground.get("x"), ground.get("y")), ("256", "512"))
@@ -174,18 +176,31 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual(tsx.find("tileoffset").attrib, {"x": "-36", "y": "-8"})
         spawn = level.find(".//object[@type='Spawn']")
         monster = level.find(".//object[@type='Monster']")
+        self.assertEqual(spawn.get("name"), "")
         self.assertEqual(properties(monster)["spawn"], ("object", spawn.get("id")))
         self.assertEqual((monster.get("x"), monster.get("y")), ("8272", "16432"))
         self.assertEqual(monster.get("name"), "A & B")
-        self.assertEqual(properties(level.find(".//object[@type='Tile']"))["tileFlags"],
-                         ("string", "2147483648"))
-        self.assertEqual(properties(level.find(".//object[@type='HouseEntry']"))["guildHall"],
-                         ("bool", "true"))
-        self.assertIsNotNone(level.find(".//object[@type='Town']"))
-        self.assertIsNotNone(lower.find(".//object[@type='Waypoint']"))
+        self.assertEqual(level.find(".//object[@type='NPC']").get("name"), "Someone")
+        metadata = properties(level.find(".//object[@type='Tile']"))
+        self.assertEqual(metadata, {
+            "tileFlags": ("string", str(0x8000000D)),
+            "protectionZone": ("bool", "true"), "noPvpZone": ("bool", "true"),
+            "noLogout": ("bool", "true"), "pvpZone": ("bool", "false"),
+            "houseId": ("int", "500"),
+        })
+        self.assertEqual(properties(lower.find(".//object[@type='Tile']")), {
+            "tileFlags": ("int", "16"),
+            "protectionZone": ("bool", "false"), "noPvpZone": ("bool", "false"),
+            "noLogout": ("bool", "false"), "pvpZone": ("bool", "true"),
+        })
+        house = level.find(".//object[@type='HouseEntry']")
+        self.assertEqual(house.get("name"), "House")
+        self.assertEqual(properties(house)["guildHall"], ("bool", "true"))
+        self.assertEqual(level.find(".//object[@type='Town']").get("name"), "A town")
+        self.assertEqual(lower.find(".//object[@type='Waypoint']").get("name"), "A point")
         self.assertEqual(json.loads(properties(root)["housesWithoutEntry"][1])[0]["houseId"], 501)
 
-    def test_client_directory_and_catalog_object_names(self):
+    def test_client_directory_and_catalog_names_in_tileset(self):
         client = self.directory / "Client folder"
         client.mkdir()
         (client / "Tibia.dat").write_bytes(fixture_dat())
@@ -197,7 +212,18 @@ class ConversionTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         root = ET.parse(self.output / "fixture.tmx").getroot()
         objects = root.findall(".//objectgroup[@name='Items']/object")
-        self.assertEqual([obj.get("name") for obj in objects], ["Chest & crate", "Item 254"])
+        self.assertEqual([obj.get("name") for obj in objects], ["", ""])
+        tiles = {}
+        for link in root.findall("tileset"):
+            tsx = ET.parse(self.output / link.get("source")).getroot()
+            for tile_def in tsx.findall("tile"):
+                gid = int(link.get("firstgid")) + int(tile_def.get("id"))
+                tiles[gid] = properties(tile_def)
+        chest, other = (tiles[int(obj.get("gid"))] for obj in objects)
+        self.assertEqual(chest["itemName"], ("string", "Chest & crate"))
+        self.assertEqual(chest["serverId"], ("int", "253"))
+        self.assertEqual(chest["clientId"], ("int", "101"))
+        self.assertNotIn("itemName", other)
 
     def test_rejects_mixed_and_incomplete_client_options(self):
         base = [str(self.map), "--items-otb", str(self.otb), "--output", str(self.output)]
@@ -211,6 +237,49 @@ class ConversionTest(unittest.TestCase):
                     main([*base, *extra])
                 self.assertEqual(exc.exception.code, 2)
                 self.assertIn(error, output.getvalue())
+
+    def test_exports_catalog_flags_and_dat_properties_on_base_tiles(self):
+        version = pack("IBHIII", 0, 1, 140, 3, 20, 1) + bytes(128)
+        self.otb.write_bytes(b"OTBI" + node(
+            0, version, catalog_item(1, 100, 100),
+            catalog_item(2, 253, 101, flags=0x20C5, top_order=0),
+            catalog_item(0, 254, 102, flags=0x0002),
+        ))
+        sprite = pack("7BH", 1, 1, 1, 1, 1, 1, 1, 1)
+        ground = pack("BHB", 0, 0, 255) + sprite
+        chest = pack("BBBHHBHHBHB", 1, 2, 21, 0, 42, 24, 0, 0, 25, 0, 255) + sprite
+        top = bytes([3, 255]) + sprite
+        self.dat.write_bytes(pack("IHHHH", 0x4C2C7993, 102, 0, 0, 0) + ground + chest + top)
+        tile = node(5, pack("BBBH", 0, 0, 9, 100), item(253), item(254))
+        self.map.write_bytes(file_map(b"", node(4, pack("HHB", 0, 0, 7), tile)))
+        code, _, stderr = self.run_cli()
+        self.assertEqual(code, 0, stderr)
+
+        root = ET.parse(self.output / "tiles-01.tsx").getroot()
+        ground, chest, top = [properties(tile_def) for tile_def in root.findall("tile")]
+        self.assertEqual(ground["ground"], ("bool", "true"))
+        self.assertEqual(ground["container"], ("bool", "false"))
+        self.assertEqual(ground["groundSpeed"], ("int", "0"))
+        self.assertNotIn("otbTopOrder", ground)
+        self.assertEqual(chest, {
+            "serverId": ("int", "253"), "clientId": ("int", "101"),
+            "ground": ("bool", "false"), "container": ("bool", "true"),
+            "blockSolid": ("bool", "true"), "blockProjectile": ("bool", "false"),
+            "blockPathfind": ("bool", "true"), "moveable": ("bool", "true"),
+            "stackable": ("bool", "true"), "alwaysOnTop": ("bool", "true"),
+            "groundBorder": ("bool", "true"), "onBottom": ("bool", "true"),
+            "onTop": ("bool", "false"), "otbTopOrder": ("int", "0"),
+            "variantX": ("int", "0"), "variantY": ("int", "0"), "variantZ": ("int", "0"),
+            "spriteIds": ("string", "[[1]]"), "elevation": ("int", "0"),
+            "displacementX": ("int", "0"), "displacementY": ("int", "0"),
+            "lightLevel": ("int", "0"), "lightColor": ("int", "42"),
+        })
+        self.assertEqual(top["blockProjectile"], ("bool", "true"))
+        self.assertEqual(top["onTop"], ("bool", "true"))
+        for flag in ("onBottom", "groundBorder", "alwaysOnTop"):
+            self.assertEqual(top[flag], ("bool", "false"))
+        for optional in ("groundSpeed", "otbTopOrder", "displacementX", "elevation", "lightLevel"):
+            self.assertNotIn(optional, top)
 
     def test_refuses_existing_output_and_rolls_back_bad_art(self):
         self.map.write_bytes(file_map(b"", node(4, pack("HHB", 0, 0, 7),
@@ -259,9 +328,14 @@ class ConversionTest(unittest.TestCase):
         self.assertIsNone(ground_tsx.find("tile/animation"))
 
         images = []
+        expected_sprites = ([[1, 2], [2, 1], [1, 2]], [[2, 1], [1, 2], [2, 1]])
         for variant, base in enumerate(tile_defs[:2]):
-            self.assertEqual(properties(base)["serverId"], ("int", "253"))
-            self.assertEqual(properties(base)["clientId"], ("int", "101"))
+            props = properties(base)
+            self.assertEqual(props["serverId"], ("int", "253"))
+            self.assertEqual(props["clientId"], ("int", "101"))
+            self.assertEqual(props["variantX"], ("int", str(variant)))
+            self.assertEqual(props["spriteIds"][0], "string")
+            self.assertEqual(json.loads(props["spriteIds"][1]), expected_sprites[variant])
             frames = base.findall("animation/frame")
             frame_ids = [int(frame.attrib["tileid"]) for frame in frames]
             self.assertEqual(frame_ids, [variant, 2 + variant * 2, 3 + variant * 2])
@@ -272,6 +346,7 @@ class ConversionTest(unittest.TestCase):
                 self.assertEqual((image.attrib["width"], image.attrib["height"]), ("64", "32"))
                 cycle.append((self.output / image.attrib["source"]).read_bytes())
             images.append(cycle)
+        self.assertTrue(all(tile.find("properties") is None for tile in tile_defs[2:]))
         self.assertNotEqual(images[0][0], images[0][1])
         self.assertEqual(images[0][0], images[0][2])
         self.assertEqual(images[1], [images[0][1], images[0][0], images[0][1]])
@@ -314,16 +389,50 @@ class ConversionTest(unittest.TestCase):
 
         items = upper.find("objectgroup[@name='Items']")
         self.assertEqual(items.attrib["draworder"], "index")
+        self.assertTrue(all(obj.get("name") == "" for obj in items.findall("object")))
         order = [
             (int(properties(obj)["stackLevel"][1]), int(obj.attrib["x"]) // 32,
              int(obj.attrib["y"]) // 32 - 1)
             for obj in items.findall("object")
         ]
         self.assertEqual(order, [
-            (0, 5, 2),
-            (1, 8, 1), (1, 3, 2), (1, 4, 2), (1, 7, 2), (1, 6, 2),
-            (2, 3, 2), (3, 3, 2),
+            (3, 3, 2), (1, 3, 2), (2, 3, 2), (1, 4, 2),
+            (0, 5, 2), (1, 6, 2), (1, 7, 2), (1, 8, 1),
         ])
+
+    def test_orders_dat_passes_before_overlapping_sprite_from_next_cell(self):
+        version = pack("IBHIII", 0, 1, 140, 3, 20, 1) + bytes(128)
+        entries = [catalog_item(1, 100, 100)]
+        entries.extend(catalog_item(0, item_id, item_id) for item_id in range(101, 106))
+        self.otb.write_bytes(b"OTBI" + node(0, version, *entries))
+        small = pack("7BH", 1, 1, 1, 1, 1, 1, 1, 1)
+        ground = pack("BHB", 0, 150, 255) + small
+        top, border, bottom, common = (
+            tags + small for tags in (b"\x03\xff", b"\x01\xff", b"\x02\xff", b"\xff")
+        )
+        tree = pack("BBHHB8B4H", 2, 24, 4, 8, 255, 2, 2, 64, 1, 1, 1, 1, 1, 2, 2, 2, 2)
+        self.dat.write_bytes(pack("IHHHH", 0x4C2C7993, 105, 0, 0, 0)
+                             + ground + top + border + bottom + common + tree)
+        later = node(5, pack("BBBH", 3, 2, 9, 100), item(105))
+        earlier = node(
+            5, pack("BBBH", 2, 2, 9, 100), item(101), item(104), item(103), item(102),
+            item(104, b"\x04" + pack("H", 42)), item(101),
+        )
+        self.map.write_bytes(file_map(b"", node(4, pack("HHB", 0, 0, 7), later, earlier)))
+        code, _, stderr = self.run_cli()
+        self.assertEqual(code, 0, stderr)
+
+        root = ET.parse(self.output / "fixture.tmx").getroot()
+        layer = root.find(".//objectgroup[@name='Items']")
+        self.assertEqual(layer.get("draworder"), "index")
+        objects = layer.findall("object")
+        self.assertEqual([properties(obj)["stackLevel"][1] for obj in objects],
+                         ["4", "3", "2", "5", "1", "6", "1"])
+        self.assertEqual(properties(objects[3])["actionId"], ("int", "42"))
+        self.assertEqual([obj.get("x") for obj in objects], ["64"] * 6 + ["96"])
+        self.assertEqual((objects[-1].get("width"), objects[-1].get("height")), ("64", "64"))
+        first_tileset = ET.parse(self.output / root.find("tileset").get("source")).getroot()
+        self.assertEqual(first_tileset.find("tileoffset").attrib, {"x": "-36", "y": "-8"})
 
     def test_diagnostics_for_missing_assets_and_companions(self):
         self.map.write_bytes(file_map(b"\x0b" + string("missing.xml")))

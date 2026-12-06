@@ -10,7 +10,10 @@ from itertools import count
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from .art import HOOK_EAST, HOOK_SOUTH, TILE_SIZE, Appearance, CatalogItem, Sprites, write_png
+from .art import (
+    DISPLACEMENT, GROUND, GROUND_BORDER, HOOK_EAST, HOOK_SOUTH, ON_BOTTOM, ON_TOP, TILE_SIZE,
+    Appearance, CatalogItem, Sprites, write_png,
+)
 from .binary import FormatError
 from .metadata import Spawn
 from .otbm import Item, Location, MapData, Position, Properties
@@ -20,6 +23,20 @@ CHUNK_FORMAT = f"<{CHUNK_SIZE * CHUNK_SIZE}I"
 # Classic DAT files store frame counts without per-frame durations.
 FRAME_DURATION_MS = 500
 TileRecord = tuple[int, Appearance, CatalogItem, Position]
+OTB_FLAG_PROPERTIES = {
+    "blockSolid": 1 << 0,
+    "blockProjectile": 1 << 1,
+    "blockPathfind": 1 << 2,
+    "moveable": 1 << 6,
+    "stackable": 1 << 7,
+    "alwaysOnTop": 1 << 13,
+}
+TILE_FLAG_PROPERTIES = {
+    "protectionZone": 1 << 0,
+    "noPvpZone": 1 << 2,
+    "noLogout": 1 << 3,
+    "pvpZone": 1 << 4,
+}
 
 
 def xml_text(value: str) -> str:
@@ -64,6 +81,54 @@ def write_xml(path: Path, root: ET.Element):
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
 
 
+def tile_properties(record: TileRecord) -> Properties:
+    server, appearance, entry, variant = record
+    x, y, z = variant
+    properties: Properties = {
+        "serverId": server,
+        "clientId": entry.client_id,
+        "ground": entry.is_ground,
+        "container": entry.is_container,
+        **{name: bool(entry.flags & mask) for name, mask in OTB_FLAG_PROPERTIES.items()},
+        "groundBorder": GROUND_BORDER in appearance.flags,
+        "onBottom": ON_BOTTOM in appearance.flags,
+        "onTop": ON_TOP in appearance.flags,
+        "variantX": x,
+        "variantY": y,
+        "variantZ": z,
+        "spriteIds": json.dumps(
+            [appearance.frame(variant, frame) for frame in range(appearance.frame_count)],
+            separators=(",", ":"),
+        ),
+    }
+    if entry.name:
+        properties["itemName"] = entry.name
+    if entry.top_order is not None:
+        properties["otbTopOrder"] = entry.top_order
+    if appearance.ground_speed is not None:
+        properties["groundSpeed"] = appearance.ground_speed
+    if appearance.elevation is not None:
+        properties["elevation"] = appearance.elevation
+    if DISPLACEMENT in appearance.flags:
+        properties["displacementX"], properties["displacementY"] = appearance.displacement
+    if appearance.light is not None:
+        properties["lightLevel"], properties["lightColor"] = appearance.light
+    return properties
+
+
+def item_draw_pass(flags: frozenset[int]) -> int:
+    # A tile object is drawn once. Use the final pass if it has both top and bottom flags.
+    if ON_TOP in flags:
+        return 4
+    if GROUND in flags:
+        return 0
+    if GROUND_BORDER in flags:
+        return 1
+    if ON_BOTTOM in flags:
+        return 2
+    return 3
+
+
 @dataclass(slots=True)
 class Graphic:
     gid: int
@@ -74,7 +139,7 @@ class Graphic:
 class Floor:
     tile_count: int = 0
     ground_chunks: dict[tuple[int, int], list[int]] = field(default_factory=dict)
-    items: list[tuple[tuple[int, bool, int, int], ET.Element]] = field(default_factory=list)
+    items: list[tuple[tuple[int, int, int, int], ET.Element]] = field(default_factory=list)
     metadata: dict[str, list[ET.Element]] = field(default_factory=dict)
 
     def set_ground(self, x: int, y: int, gid: int):
@@ -139,7 +204,7 @@ class TileGraphics:
             written_images.add(image)
         tile = ET.Element("tile", id=str(tile_id))
         if frame_index == 0:
-            write_properties(tile, {"serverId": server, "clientId": entry.client_id})
+            write_properties(tile, tile_properties(record))
         width, height = appearance.size
         ET.SubElement(tile, "image", source=f"tiles/{image}",
                       width=str(width), height=str(height))
@@ -230,9 +295,10 @@ class MapWriter:
             floor = self.floors.setdefault(z, Floor())
             floor.tile_count += 1
             if tile.flags or tile.house_id or not tile.items:
-                properties = {}
-                if tile.flags:
-                    properties["tileFlags"] = tile.flags
+                properties = {
+                    "tileFlags": tile.flags,
+                    **{name: bool(tile.flags & mask) for name, mask in TILE_FLAG_PROPERTIES.items()},
+                }
                 if tile.house_id:
                     properties["houseId"] = tile.house_id
                 self.add_location("Tile metadata", Location(tile.position, "", "Tile", properties))
@@ -244,13 +310,13 @@ class MapWriter:
             start = 0 if definitions[0][0].is_ground else 1
             for depth, (item, (entry, appearance)) in enumerate(zip(tile.items, definitions), start):
                 graphic = self.graphics.collect(item, entry, appearance, tile.position, hooks)
-                placements.append((floor, tile.position, depth, item, graphic))
+                placements.append((floor, tile.position, depth, item, graphic, appearance))
         self.stats.tiles = len(data.tiles)
         self.stats.placed_items = len(placements)
         return placements
 
     def put_tiles(self, placements):
-        for floor, position, depth, item, graphic in placements:
+        for floor, position, depth, item, graphic, appearance in placements:
             x, y, _ = position
             has_instance_data = bool(item.properties or item.contents)
             if depth == 0 and not has_instance_data:
@@ -263,15 +329,15 @@ class MapWriter:
                     ensure_ascii=False, separators=(",", ":"),
                 )
             width, height = graphic.size
-            name = self.catalog[item.server_id].name or f"Item {item.server_id}"
             obj = self.make_object(
-                name, "Item", x * TILE_SIZE, (y + 1) * TILE_SIZE,
+                "", "Item", x * TILE_SIZE, (y + 1) * TILE_SIZE,
                 gid=str(graphic.gid), width=str(width), height=str(height),
             )
             write_properties(obj, properties)
-            # Former tile layers drew in Y, X order before their object layer.
-            # For former objects, ties on Y retain source order through the stable sort.
-            order = (depth, has_instance_data, y, 0 if has_instance_data else x)
+            # OTClient visits / diagonals in increasing X. The anchor stays on the source cell.
+            # Servers prepend ordinary items when loading OTBM, so OTClient's reverse traversal
+            # of the ordinary network stack draws those items in their original file order.
+            order = (x + y, x, item_draw_pass(appearance.flags), depth)
             floor.items.append((order, obj))
             self.stats.tile_objects += 1
 

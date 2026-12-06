@@ -9,9 +9,11 @@ from .binary import FormatError, Reader, read_tree
 from .otbm import Item, Position
 
 TILE_SIZE = 32
+GROUND, GROUND_BORDER, ON_BOTTOM, ON_TOP = 0, 1, 2, 3
 STACKABLE = 5
 FLUID_CONTAINER, SPLASH = 10, 11
 HANGABLE, HOOK_SOUTH, HOOK_EAST = 17, 18, 19
+DISPLACEMENT = 24
 TRANSPARENT_SPRITE = bytes(TILE_SIZE * TILE_SIZE * 4)
 
 
@@ -20,6 +22,9 @@ class CatalogItem:
     client_id: int
     is_ground: bool
     name: str = ""
+    is_container: bool = False
+    flags: int = 0
+    top_order: int | None = None
 
 
 def load_catalog(path: Path, expected_version: tuple[int, int]) -> dict[int, CatalogItem]:
@@ -42,9 +47,10 @@ def load_catalog(path: Path, expected_version: tuple[int, int]) -> dict[int, Cat
         reader = node.reader(path)
         if node.children:
             raise reader.error("unexpected item catalog child node")
-        reader.skip(4)  # item flags
+        flags = reader.u32()
         server_id = client_id = 0
         name = ""
+        top_order = None
         while reader:
             tag = reader.u8()
             if tag == 0x12:  # Length-prefixed item name.
@@ -58,11 +64,18 @@ def load_catalog(path: Path, expected_version: tuple[int, int]) -> dict[int, Cat
                     server_id = reader.u16()
                 else:
                     client_id = reader.u16()
+            elif tag == 0x2B:
+                if size != 1:
+                    raise reader.error("invalid item top order field length")
+                top_order = reader.u8()
             else:
                 reader.skip(size)
         if server_id == 0 or server_id in catalog:
             raise reader.error(f"missing or duplicate server ID {server_id}")
-        catalog[server_id] = CatalogItem(client_id, is_ground=node.kind == 1, name=name)
+        catalog[server_id] = CatalogItem(
+            client_id, is_ground=node.kind == 1, name=name, is_container=node.kind == 2,
+            flags=flags, top_order=top_order,
+        )
     return catalog
 
 
@@ -76,6 +89,9 @@ class Appearance:
     flags: frozenset[int]
     sprites: tuple[int, ...]
     frame_count: int = 1
+    ground_speed: int | None = None
+    elevation: int | None = None
+    light: tuple[int, int] | None = None
 
     @property
     def size(self) -> tuple[int, int]:
@@ -136,13 +152,18 @@ def load_appearances(path: Path) -> dict[int, Appearance]:
             reader.source = f"{path}, {category} {client_id}"
             flags = set()
             displacement = (0, 0)
+            ground_speed = elevation = light = None
             while (tag := reader.u8()) != 255:
                 flags.add(tag)
-                if tag == 24:
-                    displacement = reader.unpack("HH")
+                if tag == GROUND:
+                    ground_speed = reader.u16()
                 elif tag == 21:
-                    reader.skip(4)
-                elif tag in (0, 8, 9, 25, 28, 29, 32, 34):
+                    light = reader.unpack("HH")
+                elif tag == DISPLACEMENT:
+                    displacement = reader.unpack("HH")
+                elif tag == 25:
+                    elevation = reader.u16()
+                elif tag in (8, 9, 28, 29, 32, 34):
                     reader.skip(2)
                 elif tag == 33:
                     reader.skip(6)
@@ -162,7 +183,7 @@ def load_appearances(path: Path) -> dict[int, Appearance]:
                 sprites = reader.unpack(f"{size}H")
                 appearances[client_id] = Appearance(
                     columns, rows, layers, (x, y, z), displacement, frozenset(flags), sprites,
-                    frame_count=frames,
+                    frame_count=frames, ground_speed=ground_speed, elevation=elevation, light=light,
                 )
             else:
                 reader.skip(size * 2)
