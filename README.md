@@ -1,6 +1,6 @@
 # otbm2tmx
 
-Convert an OTBM map and local Tibia graphics into an editable Tiled map. **Only classic Tibia 8.60 is tested and guaranteed.** Other recognized combinations print an experimental compatibility warning.
+Convert an OTBM map and local Tibia graphics into an editable Tiled map. **Only classic Tibia 8.60 is tested.** Other recognized combinations print an experimental compatibility warning.
 
 ## Requirements
 
